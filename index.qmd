@@ -15,6 +15,8 @@ Across all scenarios, partners called closer in time than expected by chance in 
 
 - **[Coordination analysis](scripts/coordination_analysis.qmd)**: assignment of call series to the two partners, randomization tests and coordination scores
 - **[Validation with simulated calling](scripts/null_simulation.qmd)**: the same procedure applied to simulated pairs that call independently or in coordination, to check for false positives
+- **[Vocal activity and call-series structure](scripts/coauthors/Water_rail_analysis_ESM.Rmd)**: daily and seasonal vocal activity and the structure of call series (analysis by D. Logue and J. Jedlikowski)
+- **[Fine-scale coordination within joint series](scripts/coauthors/WR_fine_scale_analysis_ESM.Rmd)**: timing of calls within jointly produced series (analysis by J. Jedlikowski)
 
 ## Main results
 

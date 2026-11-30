@@ -207,7 +207,7 @@ $$
 {\text{obs} + \text{mean.random}}
 $$
 
-For overlap counts, positive values indicate a tendency to overlap while negative values indicate a tendency to alternate. For temporal proximity (mean time to the closest call from the other individual), negative values indicate that individuals call closer in time than expected by chance. NA values will be returned when events cannot be randomized (e.g. too few signals).
+For temporal overlap (number of overlapping series), positive values indicate a tendency to overlap while negative values indicate a tendency to alternate. For temporal proximity (mean time to the closest call from the other individual), negative values indicate that individuals call closer in time than expected by chance. NA values will be returned when events cannot be randomized (e.g. too few signals).
 
 Each singing event is one 2-h window (before or after dawn) of a pair. For each assignment probability, `test_coordination_impute()` creates 100 imputed data sets per window and each one is compared against 1000 randomizations. The coordination scores of every imputation are kept (`attr(x, "imputation.results")`) to show the spread across plausible ID assignments.
 
@@ -346,7 +346,7 @@ range(coor_scores_df$proportion)
 
 ```
 
-## Overlap counts
+## Temporal overlap
 ```{r}
 #| eval: false
 
@@ -398,7 +398,7 @@ labels_vec <- c(
   "0.5/0.5"
 )
 
-coor_scores_df$type <- "Overlap counts"
+coor_scores_df$type <- "Temporal overlap"
 
 gg_count <- ggplot(coor_scores_df, aes(x = factor(prob), y = coor_scores)) +
       geom_hline(yintercept = 0, col = "red2", lty = 2, lwd = 1) +
@@ -462,7 +462,11 @@ range(coor_scores_df$proportion)
 ```{r}
 
 # combine plots
-gg_both <- cowplot::plot_grid(gg_time + ylim(c(-1, 1)), gg_count + ylim(c(-1, 1)), nrow = 2)
+# x-axis labels and title only below the bottom panel
+gg_both <- cowplot::plot_grid(
+  gg_time + ylim(c(-1, 1)) + labs(x = NULL) + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()),
+  gg_count + ylim(c(-1, 1)),
+  nrow = 2, rel_heights = c(0.88, 1), align = "v")
 
 # save for the website home page
 ggsave("./output/coordination_scores.png", gg_both, width = 10, height = 7, dpi = 200, bg = "white")
@@ -479,7 +483,7 @@ gg_both
 
 - Waterrail pairs call closer in time and overlap their call series more often than expected by chance, across all assignment scenarios
 - Temporal proximity: 77-86% of window-level scores were negative (mean across scenarios = 81%), slightly higher with more asymmetric contributions
-- Overlap counts: 84-86% of window-level scores were positive (mean across scenarios = 85%)
+- Temporal overlap: 84-86% of window-level scores were positive (mean across scenarios = 85%)
 - 46 of 50 two-hour windows were analyzed (4 windows had 3 or fewer call series)
 
 ::: 

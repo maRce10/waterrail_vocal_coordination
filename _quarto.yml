@@ -5,6 +5,8 @@ project:
     - index.qmd
     - scripts/coordination_analysis.qmd
     - scripts/null_simulation.qmd
+    - scripts/coauthors/Water_rail_analysis_ESM.Rmd
+    - scripts/coauthors/WR_fine_scale_analysis_ESM.Rmd
 
 execute:
   freeze: auto
@@ -24,6 +26,10 @@ website:
         text: Coordination analysis
       - href: scripts/null_simulation.qmd
         text: Validation
+      - href: scripts/coauthors/Water_rail_analysis_ESM.Rmd
+        text: Vocal activity
+      - href: scripts/coauthors/WR_fine_scale_analysis_ESM.Rmd
+        text: Fine-scale coordination
     right:
       - icon: github
         href: https://github.com/maRce10/waterrail_vocal_coordination

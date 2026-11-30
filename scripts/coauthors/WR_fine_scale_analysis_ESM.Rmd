@@ -1,0 +1,315 @@
+---
+title: "Fine-scale coordination within joint series"
+author: Jan Jedlikowski
+date: "2026-09-21"
+---
+
+# 1.0 Load packages
+
+```{r libraries, message=FALSE, warning=FALSE}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(survival)
+```
+
+# 2.0 Import data
+
+```{r import-data}
+
+note_data <- read.csv("../../data/coauthors/WR_fine_scale.csv", sep=";", dec=",", fileEncoding="UTF-8-BOM")
+```
+
+# 3.0 Prepare variables
+
+```{r prepare-data}
+
+# Treat breeding pair as a grouping variable; role_ID identifies the bird that
+# initiated the collective call or joined it as the follower.
+note_data$pair <- factor(note_data$pair)
+note_data$role <- factor(note_data$role_ID, levels=c(1,2), labels=c("Initiator","Follower"))
+
+# Notes are ordered separately for each bird within each collective call.
+# IOI is the interval between consecutive note onsets of that same bird; the
+# final note of each series has no following onset and therefore no IOI.
+note_data <- note_data %>%
+  arrange(pair, duet_global_no, role_ID, start_s) %>%
+  group_by(pair, duet_global_no, role) %>%
+  mutate(note_duration_s=end_s-start_s, next_start_s=lead(start_s), ioi_s=next_start_s-start_s) %>%
+  ungroup()
+```
+
+# 4.0 Prepare follower joining data
+
+```{r prepare-follower}
+
+# Joining latency is measured from the initiator's first note onset to the
+# follower's first onset, independently of whether their notes overlap.
+joining_data <- note_data %>% group_by(pair, duet_global_no) %>%
+  summarise(initiator_start_s=min(start_s[role=="Initiator"]), follower_start_s=min(start_s[role=="Follower"]), .groups="drop")
+
+joining_data$joining_latency_s <- joining_data$follower_start_s-joining_data$initiator_start_s
+
+initiator_notes <- note_data %>% filter(role=="Initiator") %>% select(pair, duet_global_no, start_s, end_s)
+
+# A follower is classified as joining during an initiator note if at least
+# one initiator note spans the follower's first onset.
+joining_data <- left_join(joining_data, initiator_notes, by=c("pair","duet_global_no"))
+joining_data$active_entry <- joining_data$start_s <= joining_data$follower_start_s & joining_data$end_s > joining_data$follower_start_s
+
+joining_data <- joining_data %>% group_by(pair, duet_global_no, initiator_start_s, follower_start_s, joining_latency_s) %>%
+  summarise(initiator_active=any(active_entry), .groups="drop")
+```
+
+# 5.0 Descriptive statistics of follower joining
+
+```{r joining-stat}
+
+# First average within each pair, then summarise across pairs
+joining_pair <- joining_data %>% group_by(pair) %>%
+  summarise(mean_latency=mean(joining_latency_s), initiator_active_pct=mean(initiator_active)*100, .groups="drop")
+
+mean(joining_pair$mean_latency)
+sd(joining_pair$mean_latency)
+median(joining_pair$mean_latency)
+range(joining_pair$mean_latency)
+
+mean(joining_pair$initiator_active_pct)
+sd(joining_pair$initiator_active_pct)
+```
+
+# 6.0 Call-series structure
+
+```{r call-structure}
+
+# The first onset and last offset delimit each bird's series within
+# collective call; these spans include silence between successive notes.
+call_structure <- note_data %>% group_by(pair, duet_global_no) %>%
+  summarise(initiator_start=min(start_s[role=="Initiator"]), initiator_end=max(end_s[role=="Initiator"]), follower_start=min(start_s[role=="Follower"]), follower_end=max(end_s[role=="Follower"]), .groups="drop")
+
+call_structure$initiator_duration <- call_structure$initiator_end-call_structure$initiator_start
+call_structure$follower_duration <- call_structure$follower_end-call_structure$follower_start
+call_structure$series_start <- pmin(call_structure$initiator_start, call_structure$follower_start)
+call_structure$series_end <- pmax(call_structure$initiator_end, call_structure$follower_end)
+call_structure$collective_duration <- call_structure$series_end-call_structure$series_start
+
+# This measures overlap between the periods from each bird's first note onset to its last note offset. 
+call_structure$overlap_start <- pmax(call_structure$initiator_start, call_structure$follower_start)
+call_structure$overlap_end <- pmin(call_structure$initiator_end, call_structure$follower_end)
+call_structure$overlap_duration <- pmax(0, call_structure$overlap_end-call_structure$overlap_start)
+call_structure$overlap_percent <- 100*call_structure$overlap_duration/call_structure$collective_duration
+
+# Check whether the initiator was also the last bird to stop calling
+call_structure$initiator_ended_last <- call_structure$initiator_end > call_structure$follower_end
+
+# Remove temporary variables used only to calculate duration and overlap
+call_structure$series_start <- NULL
+call_structure$series_end <- NULL
+call_structure$overlap_start <- NULL
+call_structure$overlap_end <- NULL
+
+# Average within pairs before summarizing across pairs
+call_structure_pair <- call_structure %>% group_by(pair) %>%
+  summarise(initiator_duration=mean(initiator_duration), follower_duration=mean(follower_duration), overlap_percent=mean(overlap_percent), initiator_ended_last_pct=mean(initiator_ended_last)*100, .groups="drop")
+
+mean(call_structure_pair$initiator_duration)
+sd(call_structure_pair$initiator_duration)
+mean(call_structure_pair$follower_duration)
+sd(call_structure_pair$follower_duration)
+mean(call_structure_pair$initiator_ended_last_pct)
+sd(call_structure_pair$initiator_ended_last_pct)
+mean(call_structure_pair$overlap_percent)
+sd(call_structure_pair$overlap_percent)
+```
+
+# 7.0 Note-level structure
+
+```{r note-structure}
+
+# Each bird's rate is the reciprocal of its mean within-series onset IOI.
+rate_by_series <- note_data %>% group_by(pair, duet_global_no, role) %>%
+  summarise(mean_ioi_s=mean(ioi_s, na.rm=TRUE), note_rate_hz=1/mean_ioi_s, .groups="drop")
+
+# For each collective call, divide the faster bird's note rate by
+# the slower bird's note rate. A value of 1 indicates equal rates.
+rate_by_call <- rate_by_series %>% select(pair, duet_global_no, role, note_rate_hz) %>% pivot_wider(names_from=role, values_from=note_rate_hz)
+
+rate_by_call$rate_ratio <- pmax(rate_by_call$Initiator, rate_by_call$Follower)/pmin(rate_by_call$Initiator, rate_by_call$Follower)
+
+pair_rate_summary <- rate_by_call %>% group_by(pair) %>% summarise(mean_rate_ratio=mean(rate_ratio), .groups="drop")
+mean(pair_rate_summary$mean_rate_ratio)
+sd(pair_rate_summary$mean_rate_ratio)
+median(pair_rate_summary$mean_rate_ratio)
+range(pair_rate_summary$mean_rate_ratio)
+
+# Prepare separate note tables for the initiator and follower to calculate
+# temporal overlap between their individual notes.
+initiator_notes <- note_data %>% filter(role=="Initiator") %>% select(pair, duet_global_no, start_s, end_s)
+names(initiator_notes)[3:4] <- c("initiator_start", "initiator_end")
+follower_notes <- note_data %>% filter(role=="Follower") %>% select(pair, duet_global_no, start_s, end_s)
+names(follower_notes)[3:4] <- c("follower_start", "follower_end")
+
+# Compare every initiator note with every follower note from the same call.
+note_pairs <- merge(initiator_notes, follower_notes, by=c("pair","duet_global_no"))
+note_pairs$overlap_start <- pmax(note_pairs$initiator_start, note_pairs$follower_start)
+note_pairs$overlap_end <- pmin(note_pairs$initiator_end, note_pairs$follower_end)
+note_pairs$overlap_s <- pmax(0, note_pairs$overlap_end-note_pairs$overlap_start)
+
+note_overlap_time <- note_pairs %>% group_by(pair, duet_global_no) %>% summarise(overlap_s=sum(overlap_s), .groups="drop")
+active_time <- note_data %>% group_by(pair, duet_global_no) %>% summarise(active_time_s=sum(note_duration_s), .groups="drop")
+overlap_time_by_call <- left_join(note_overlap_time, active_time, by=c("pair","duet_global_no"))
+
+# Calculate the percentage of time when both birds produced notes simultaneously.
+# Subtract note overlap from the summed note durations to avoid counting
+# simultaneous production twice. Silent gaps between notes are excluded.
+overlap_time_by_call$overlap_time_pct <- 100*overlap_time_by_call$overlap_s/(overlap_time_by_call$active_time_s-overlap_time_by_call$overlap_s)
+
+pair_overlap_time <- overlap_time_by_call %>% group_by(pair) %>% summarise(mean_overlap_time=mean(overlap_time_pct), .groups="drop")
+mean(pair_overlap_time$mean_overlap_time)
+sd(pair_overlap_time$mean_overlap_time)
+range(pair_overlap_time$mean_overlap_time)
+```
+
+# 7.1 Plot note-rate ratio and note overlap
+
+```{r plot-note-rate-note-overlap}
+
+# Plot note-ration within call series
+pair_rate_plot <- rate_by_call %>% group_by(pair) %>% summarise(median_rate_ratio=median(rate_ratio), .groups="drop")
+pair_order_rate <- pair_rate_plot %>% arrange(median_rate_ratio) %>% pull(pair)
+rate_by_call_plot <- rate_by_call
+rate_by_call_plot$pair <- factor(rate_by_call_plot$pair, levels=pair_order_rate)
+pair_rate_plot$pair <- factor(pair_rate_plot$pair, levels=pair_order_rate)
+
+plot_rate <- ggplot() +
+  geom_point(data=rate_by_call_plot, aes(x=rate_ratio, y=pair), colour="#8DA6B8", alpha=0.45, size=2, position=position_jitter(width=0, height=0.12)) +
+  geom_point(data=pair_rate_plot, aes(x=median_rate_ratio, y=pair), colour="#2F5D7E", shape=18, size=4) +
+  scale_x_continuous(breaks=seq(1,3,by=0.25), expand=expansion(mult=c(0.01,0.04))) +
+  labs(x="Ratio of faster to slower note rate", y="Pair ID", title="A") + theme_classic(base_size=9) +
+  theme(plot.title=element_text(hjust=0, face="bold", size=10), axis.title.x=element_text(size=10, margin=margin(t=8)), axis.title.y=element_text(size=10, margin=margin(r=10)), axis.text=element_text(size=8), axis.line=element_line(linewidth=0.4), axis.ticks=element_line(linewidth=0.4))
+
+# Repeat the same procedure for note-overlap time
+pair_overlap_time_plot <- overlap_time_by_call %>% group_by(pair) %>% summarise(median_overlap_time=median(overlap_time_pct), .groups="drop")
+pair_order_overlap <- pair_overlap_time_plot %>% arrange(median_overlap_time) %>% pull(pair)
+overlap_time_by_call_plot <- overlap_time_by_call
+overlap_time_by_call_plot$pair <- factor(overlap_time_by_call_plot$pair, levels=pair_order_overlap)
+pair_overlap_time_plot$pair <- factor(pair_overlap_time_plot$pair, levels=pair_order_overlap)
+
+plot_overlap_time <- ggplot() +
+  geom_point(data=overlap_time_by_call_plot, aes(x=overlap_time_pct, y=pair), colour="#8DA6B8", alpha=0.45, size=2, position=position_jitter(width=0, height=0.12)) +
+  geom_point(data=pair_overlap_time_plot, aes(x=median_overlap_time, y=pair), colour="#2F5D7E", shape=18, size=4) +
+  scale_x_continuous(expand=expansion(mult=c(0.02,0.05))) +
+  labs(x="Note overlap time (%)", y="Pair ID", title="B") + theme_classic(base_size=9) +
+  theme(plot.title=element_text(hjust=0, face="bold", size=10), axis.title.x=element_text(size=10, margin=margin(t=8)), axis.title.y=element_text(size=10, margin=margin(r=10)), axis.text=element_text(size=8), axis.line=element_line(linewidth=0.4), axis.ticks=element_line(linewidth=0.4))
+
+combined_plot <- patchwork::wrap_plots(plot_rate, plot_overlap_time, ncol=2)
+combined_plot
+```
+
+# 8.0 Prepare data for ongoing coordination model
+
+```{r coord-model-prepare-data}
+
+# The Cox outcome is the onset of the next note by the focal bird after its
+# current note ends. The preceding own-onset IOI describes its recent tempo;
+# partner activity is permitted to change during the waiting interval.
+coord_data <- note_data %>% arrange(pair, duet_global_no, role, start_s) %>% group_by(pair, duet_global_no, role) %>%
+  mutate(previous_own_ioi_s=start_s-lag(start_s), next_own_onset_s=lead(start_s)) %>% ungroup()
+
+# Restrict the analysis to the period when both birds participate in the
+# collective call. If the focal bird produces no next note before either
+# bird's final note offset, this interval is censored.
+call_limits <- coord_data %>% group_by(pair, duet_global_no) %>%
+  summarise(follower_entry=min(start_s[role=="Follower"]), initiator_end=max(end_s[role=="Initiator"]), follower_end=max(end_s[role=="Follower"]), .groups="drop")
+call_limits$overlap_period_end <- pmin(call_limits$initiator_end, call_limits$follower_end)
+call_limits$initiator_end <- NULL
+call_limits$follower_end <- NULL
+
+coord_data <- left_join(coord_data, call_limits, by=c("pair","duet_global_no"))
+
+# In this Cox model, event means that the focal bird produces its next note
+# before the overlap period ends; otherwise the interval is censored at overlap period_end.
+coord_data$event <- !is.na(coord_data$next_own_onset_s) & coord_data$next_own_onset_s <= coord_data$overlap_period_end
+coord_data$risk_end_s <- ifelse(coord_data$event, coord_data$next_own_onset_s, coord_data$overlap_period_end)
+coord_data$previous_own_ioi_log <- 
+as.numeric(scale(log(coord_data$previous_own_ioi_s)))
+
+# Keep intervals with a known preceding own IOI and a positive waiting time,
+# starting from notes whose onset occurs after the follower has entered.
+coord_data <- coord_data %>% filter(!is.na(previous_own_ioi_log), start_s >= follower_entry, end_s < risk_end_s)
+
+# Divide each waiting interval at every partner-note onset or offset. This
+# makes partner_active constant within each start-stop row, as required for
+# a time-dependent covariate in the counting-process Cox formulation.
+segments <- list()
+for(i in 1:nrow(coord_data)) {
+  x <- coord_data[i,]
+  partner <- note_data[note_data$pair==x$pair & note_data$duet_global_no==x$duet_global_no & note_data$role!=x$role, ]
+  partner_starts <- partner$start_s[partner$start_s > x$end_s & partner$start_s < x$risk_end_s]
+  partner_ends <- partner$end_s[partner$end_s > x$end_s & partner$end_s < x$risk_end_s]
+  cuts <- sort(unique(c(x$end_s, x$risk_end_s, partner_starts, partner_ends)))
+  tmp <- data.frame(seg_start=head(cuts,-1), seg_end=tail(cuts,-1))
+  midpoint <- (tmp$seg_start+tmp$seg_end)/2
+  tmp$partner_active <- sapply(midpoint, function(t) any(partner$start_s <= t & partner$end_s > t))
+ 
+   # Only the terminal segment can contain the focal bird's next-note event;
+  # earlier segments are not separate independent events.
+  tmp$event <- 0
+  if(x$event) tmp$event[nrow(tmp)] <- 1
+  
+  # Model time is measured from the current own-note onset, while the risk
+  # interval begins at that note's offset (so its own sounding time is excluded).
+  tmp$tstart <- tmp$seg_start-x$start_s
+  tmp$tstop <- tmp$seg_end-x$start_s
+  tmp$pair <- x$pair
+  tmp$role <- x$role
+  tmp$previous_own_ioi_log <- x$previous_own_ioi_log
+  segments[[i]] <- tmp
+}
+
+risk_data <- bind_rows(segments)
+```
+
+# 8.1 Check proportional-hazards assumption
+
+```{r model-assumption}
+
+# Fit a preliminary proportional-hazards model to test whether effects can
+# be treated as constant over elapsed time. strata(role) allows different
+# baseline hazards by role; cluster(pair) provides pair-robust standard errors,
+# rather than a random intercept or pair-specific baseline hazard.
+coord_model_ph <- coxph(Surv(tstart, tstop, event) ~ previous_own_ioi_log + partner_active + strata(role) + cluster(pair), data=risk_data, ties="efron")
+
+# Test the proportional-hazards assumption using Schoenfeld residuals and
+# inspect their time trends before specifying the final model.
+zph <- cox.zph(coord_model_ph)
+zph
+plot(zph)
+```
+
+# 8.2 Final ongoing coordination model
+
+```{r final-model}
+
+# In the initial PH diagnostics, previous own IOI violated proportional
+# hazards (p < 0.001), whereas partner activity did not (p = 0.888). The
+# tt() term therefore lets the previous-IOI effect vary with log elapsed time.
+# Its main coefficient alone is not a time-constant hazard ratio.
+coord_model <- coxph(Surv(tstart, tstop, event) ~ previous_own_ioi_log + tt(previous_own_ioi_log) + partner_active + strata(role) + cluster(pair), data=risk_data, ties="efron", tt=function(x,t,...) x*log(t))
+summary(coord_model)
+```
+
+# 8.3 Relative contribution of own timing and partner activity
+
+```{r model-comparison}
+
+# Compare models on the same start-stop data and with the same role strata:
+# own timing only, partner activity only, and the full model with both.
+# AIC compares relative fit and complexity; it is not a causal test of whether
+# the partner deliberately adjusts the timing of the focal bird's notes.
+model_own <- coxph(Surv(tstart, tstop, event) ~ previous_own_ioi_log + tt(previous_own_ioi_log) + strata(role) + cluster(pair), data=risk_data, ties="efron", tt=function(x,t,...) x*log(t))
+model_partner <- coxph(Surv(tstart, tstop, event) ~ partner_active + strata(role) + cluster(pair), data=risk_data, ties="efron")
+
+AIC(model_own, model_partner, coord_model)
+```

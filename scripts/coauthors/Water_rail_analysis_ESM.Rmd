@@ -1,0 +1,1177 @@
+---
+title: "Vocal activity and call-series structure"
+author: David Logue, Jan Jedlikowski
+date: "2026-01-29"
+---
+
+# 1.0 Load packages
+
+```{r setup, include=FALSE}
+
+library(tidyverse)
+library(glmmTMB)
+library(splines)
+library(DHARMa)
+library(ggeffects)
+library(patchwork)
+library(knitr)
+library(performance)
+library(emmeans)
+library(cowplot)
+library(grid)
+library(suncalc)
+library(car)
+```
+
+# 2.0 Load data
+
+```{r load-data, include=FALSE}
+
+raw_data <- read.csv2("../../data/coauthors/WR_RAW.csv", fileEncoding = "UTF-8")
+days_data <- read.csv2("../../data/coauthors/WR_days_FULL.csv", fileEncoding = "UTF-8")
+meteo_data <- read.csv2("../../data/coauthors/WR_meteo.csv", fileEncoding = "UTF-8")
+```
+
+# 3.0 Prepare vocal data for binning
+
+```{r prepare-vocal-data, include=FALSE}
+
+# Rename the variables used below, attach pond identity and convert the main grouping variables to factors
+raw_data <- raw_data %>%
+  rename(no = No, pair = Pair, station = meteo.station,
+         period = period.type..laying.0..incubation.1., call_time = call.time,
+         soft_solo = soft.calls, loud_solo = loud.calls,
+         soft_1 = soft.calls_bird.1, loud_1 = loud.calls_bird.1,
+         soft_2 = soft.calls_bird.2, loud_2 = loud.calls_bird.2,
+         other_wr_100 = other.WR.within.a.100.m) %>%
+  filter(!is.na(no))
+
+pond_data <- days_data %>% select(No, pond.ID) %>% rename(no = No, pond = pond.ID)
+
+raw_data <- left_join(raw_data, pond_data, by = "no")
+
+raw_data$date <- as.Date(raw_data$date, format = "%d.%m.%Y")
+raw_data$call_time <- trimws(raw_data$call_time)
+raw_data$obs_datetime <- paste(raw_data$date, raw_data$call_time)
+raw_data$obs_datetime <- ymd_hm(raw_data$obs_datetime, tz="Europe/Warsaw")
+
+raw_data$no <- as.factor(raw_data$no)
+raw_data$pair <- as.factor(raw_data$pair)
+raw_data$pond <- as.factor(raw_data$pond)
+raw_data$station <- as.factor(raw_data$station)
+raw_data$period <- as.factor(raw_data$period)
+
+raw_data$solo <- as.integer(raw_data$solo)
+raw_data$duet <- as.integer(raw_data$duet)
+raw_data$soft_solo <- as.integer(raw_data$soft_solo)
+raw_data$loud_solo <- as.integer(raw_data$loud_solo)
+raw_data$soft_1 <- as.integer(raw_data$soft_1)
+raw_data$loud_1 <- as.integer(raw_data$loud_1)
+raw_data$soft_2 <- as.integer(raw_data$soft_2)
+raw_data$loud_2 <- as.integer(raw_data$loud_2)
+raw_data$other_wr_100 <- as.integer(raw_data$other_wr_100)
+
+raw_data$other_wr_present_100 <- as.integer(raw_data$other_wr_100 > 0)
+
+raw_data <- raw_data %>%
+  select(no, pair, pond, station, date, obs_datetime, period,
+         solo, duet, soft_solo, loud_solo, soft_1, loud_1,
+         soft_2, loud_2, other_wr_100, other_wr_present_100)
+```
+
+# 3.1 Prepare meteorological data
+
+```{r prepare-meteo-data, include=FALSE}
+
+# Build hourly weather timestamps and keep temperature and wind for matching to acoustic data
+meteo_data$station <- as.factor(meteo_data$meteo.station)
+
+meteo_data$Year <- as.integer(meteo_data$Year)
+meteo_data$Month <- as.integer(meteo_data$Month)
+meteo_data$Day <- as.integer(meteo_data$Day)
+meteo_data$Hour <- as.integer(meteo_data$Hour)
+
+meteo_data$meteo_datetime <- make_datetime(meteo_data$Year, meteo_data$Month, meteo_data$Day, meteo_data$Hour, tz = "Europe/Warsaw")
+
+meteo_data$temp <- as.numeric(meteo_data$Temp)
+meteo_data$wind <- as.numeric(meteo_data$Wind)
+
+meteo_data <- meteo_data %>% select(station, meteo_datetime, temp, wind)
+```
+
+# 4.0 Aggregate vocalisations into 2-hour bins
+
+```{r aggregate-vocalisations, include=FALSE}
+
+# Each 24-h session is divided into twelve 2-h bins, including bins with no vocalisations
+bin_width_hours <- 2
+n_bins <- 12
+
+# Station, breeding period and neighbour presence are treated as session-level attributes.
+# If these values vary within a session, distinct() would create more than one row per no.
+session_covariates <- raw_data %>% distinct(no, station, period, other_wr_present_100)
+
+session_data <- days_data
+session_data$no <- as.factor(session_data$No)
+session_data$pair <- as.factor(session_data$Pair)
+session_data$pond <- as.factor(session_data$pond.ID)
+session_data$start_datetime <- paste(session_data$start.date, session_data$start.time)
+date_orders <- c("ymd HMS", "ymd HM", "dmy HMS", "dmy HM")
+session_data$start_datetime <- parse_date_time(session_data$start_datetime, orders=date_orders, tz="Europe/Warsaw")
+
+session_data <- session_data %>% select(no, pair, pond, start_datetime)
+session_data <- left_join(session_data, session_covariates, by="no")
+
+# Create 2-hour bins for each recording session
+bins <- seq_len(n_bins)
+
+# The complete session-by-bin grid preserves genuine zero-activity periods.
+# This interpretation requires the underlying 24-h recording sessions to be complete.
+bin_grid <- expand_grid(session_data, bin=bins)
+bin_grid$bin_start <- bin_grid$start_datetime + hours((bin_grid$bin-1)*bin_width_hours)
+bin_grid$bin_end <- bin_grid$bin_start + hours(bin_width_hours)
+
+# Assign vocalisations to bins
+session_start <- session_data %>% select(no, start_datetime)
+raw_with_bins <- raw_data %>% select(no, obs_datetime, solo, duet)
+raw_with_bins <- left_join(raw_with_bins, session_start, by="no")
+raw_with_bins$time_from_start <- difftime(raw_with_bins$obs_datetime, raw_with_bins$start_datetime, units="hours")
+raw_with_bins$time_from_start <- as.numeric(raw_with_bins$time_from_start)
+raw_with_bins$bin <- floor(raw_with_bins$time_from_start/bin_width_hours)+1
+
+bin_counts <- raw_with_bins %>% group_by(no, bin) %>% summarise(solo=sum(solo, na.rm=TRUE), duet=sum(duet, na.rm=TRUE), .groups="drop")
+
+binned_data <- left_join(bin_grid, bin_counts, by=c("no","bin"))
+binned_data$solo[is.na(binned_data$solo)] <- 0
+binned_data$duet[is.na(binned_data$duet)] <- 0
+binned_data <- binned_data %>% rename(bin_start_datetime=bin_start, bin_end_datetime=bin_end) %>% select(-start_datetime)
+```
+
+# 4.1 Add sunrise, sunset and time relative to sunrise
+
+```{r add-sunrise, include=FALSE}
+
+# Sunrise and sunset are calculated for each recording date and then matched back to the 2-h bins
+binned_data$mid_bin_datetime <- binned_data$bin_start_datetime+ (binned_data$bin_end_datetime-binned_data$bin_start_datetime)/2
+binned_data$date <- as.Date(binned_data$mid_bin_datetime, tz="Europe/Warsaw")
+
+sun_dates <- unique(binned_data$date)
+sun_vars <- c("sunrise","sunset")
+sun_lat <- 53.80276
+sun_lon <- 21.57069
+sun_tz <- "Europe/Warsaw"
+
+sun_fun <- suncalc::getSunlightTimes
+sun_times <- sun_fun(date=sun_dates, lat=sun_lat, lon=sun_lon, keep=sun_vars, tz=sun_tz)
+
+sun_times$date <- as.Date(sun_times$date)
+sun_times <- sun_times %>% select(date, sunrise, sunset) %>% rename(sunrise_datetime=sunrise, sunset_datetime=sunset)
+
+binned_data <- left_join(binned_data, sun_times, by="date")
+
+sunrise_time <- binned_data$sunrise_datetime
+
+binned_data$hours_from_sunrise <- binned_data$mid_bin_datetime-sunrise_time
+binned_data$hours_from_sunrise <- as.numeric(binned_data$hours_from_sunrise, units="hours")
+
+binned_data$sunset_from_sunrise_h <- binned_data$sunset_datetime-sunrise_time
+binned_data$sunset_from_sunrise_h <- as.numeric(binned_data$sunset_from_sunrise_h, units="hours")
+
+binned_data <- binned_data %>% select(-mid_bin_datetime, -sunrise_datetime, -sunset_datetime)
+```
+
+# 4.2 Add meteorological data to 2-hour bins
+
+```{r aggregate-meteo, include=FALSE}
+
+# Average weather measurements that fall inside each 2-h acoustic bin
+meteo_join <- join_by(station, bin_start <= meteo_datetime, bin_end > meteo_datetime)
+
+meteo_bins <- bin_grid %>% select(no, bin, station, bin_start, bin_end)
+
+meteo_bins <- inner_join(meteo_bins, meteo_data, by=meteo_join)
+
+meteo_bins <- meteo_bins %>% group_by(no, bin) %>% summarise(temp=mean(temp), wind=mean(wind), .groups="drop")
+
+binned_data <- left_join(binned_data, meteo_bins, by=c("no","bin"))
+```
+
+# 5.0 Prepare predictors for analysis
+
+```{r prepare-predictors, include=FALSE}
+
+# Season is indexed to 1 April to compare breeding-stage timing across recording dates.
+# Scaling continuous predictors improves numerical stability without changing the data scale
+# used in the back-transformed prediction plots.
+binned_data <- binned_data %>%
+  mutate(season_day = as.numeric(date - as.Date(paste0(year(date), "-04-01"))),
+         across(c(hours_from_sunrise, season_day, temp, wind),
+                ~ as.numeric(scale(.x)), .names = "{.col}_s"))
+```
+
+# 6.0 Prepare long-format data and OU time coordinates
+
+```{r prepare-joint-data}
+
+# Put solo and collective counts in long format and define a continuous time coordinate for the OU structure
+binned_long <- binned_data %>% arrange(pair, bin_start_datetime)
+
+binned_long <- binned_long %>% group_by(pair) %>% mutate(pair_start=first(bin_start_datetime)) %>% ungroup()
+
+binned_long$elapsed_hours <- binned_long$bin_start_datetime-binned_long$pair_start
+binned_long$elapsed_hours <- as.numeric(binned_long$elapsed_hours, units="hours")
+binned_long$elapsed_2h_units <- round(binned_long$elapsed_hours/2, 6)
+
+binned_long$pair_start <- NULL
+binned_long$elapsed_hours <- NULL
+
+binned_long <- binned_long %>% pivot_longer(c(solo, duet), names_to="vocal_type", values_to="count")
+
+vocal_levels <- c("solo","duet")
+binned_long$vocal_type <- factor(binned_long$vocal_type, levels=vocal_levels)
+
+# A pair-specific intercept and vocal-type slope allow the solo-collective contrast to vary
+# between pairs; || does not estimate their intercept-slope correlation.
+# The OU grouping gives each pair and vocalisation type its own temporal process;
+# elapsed time retains gaps between sessions rather than treating them as adjacent bins.
+binned_long$temporal_group <- interaction(binned_long$pair, binned_long$vocal_type, drop=TRUE)
+binned_long$time_ou <- numFactor(binned_long$elapsed_2h_units)
+
+binned_long <- binned_long %>% arrange(temporal_group, elapsed_2h_units)
+```
+
+# 6.1 Initial response-distribution comparison
+
+```{r select-response-distribution}
+
+# Start with 4 df for time and season and linear terms for temperature and wind
+# Candidate families use the same fixed effects, pair-level structure and OU correlation.
+# This separates the question of the response distribution from predictor selection.
+initial_formula <- count ~ vocal_type * (
+  ns(hours_from_sunrise_s, df=4) + ns(season_day_s, df=4) +
+    temp_s + wind_s + period + other_wr_present_100) +
+  (1|pond) + (1+vocal_type||pair) + ou(time_ou+0|temporal_group)
+
+model_control <- glmmTMBControl(optCtrl=list(iter.max=20000, eval.max=20000))
+
+m_poisson_initial <- glmmTMB(initial_formula, data=binned_long,
+                             family=poisson, control=model_control)
+m_nb1_initial <- glmmTMB(initial_formula, data=binned_long,
+                         family=nbinom1, control=model_control)
+m_nb2_initial <- glmmTMB(initial_formula, data=binned_long,
+                         family=nbinom2, control=model_control)
+
+AIC(m_poisson_initial, m_nb1_initial, m_nb2_initial)
+
+# The comparison favoured Poisson; NB1 was close (Delta AIC about 1.94),
+# so the simpler distribution was retained. Compare only models with valid fitted likelihoods.
+```
+
+# 6.2 Select functional forms of continuous predictors
+
+```{r select-functional-forms}
+
+# Screen each continuous predictor separately. Time and season were first checked over 3-5 df, while temperature and wind were compared from linear to 3 df. Extend the range when the lowest AIC is at the boundary; if models differ by <2 AIC units, keep the simpler form
+
+# Time from sunrise
+m_time3 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=3))
+m_time5 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=5))
+m_time6 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=6))
+m_time7 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=7))
+AIC(m_time3, m_poisson_initial, m_time5, m_time6, m_time7)
+
+# Season
+m_season3 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=3))
+m_season5 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=5))
+m_season6 <- update(m_poisson_initial, formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=6))
+AIC(m_season3, m_poisson_initial, m_season5, m_season6)
+
+# Temperature
+m_temp2 <- update(m_poisson_initial, formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=2))
+m_temp3 <- update(m_poisson_initial, formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=3))
+m_temp4 <- update(m_poisson_initial, formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=4))
+AIC(m_poisson_initial, m_temp2, m_temp3, m_temp4)
+
+# Wind
+m_wind2 <- update(m_poisson_initial, formula=.~.-vocal_type*wind_s+vocal_type*ns(wind_s,df=2))
+m_wind3 <- update(m_poisson_initial, formula=.~.-vocal_type*wind_s+vocal_type*ns(wind_s,df=3))
+AIC(m_poisson_initial, m_wind2, m_wind3)
+```
+
+# 6.3 Final model comparing solo and collective vocalisations
+
+```{r final-model-comparison}
+
+# AIC screening retained natural splines for time (6 df), season (5 df),
+# temperature (3 df) and wind (2 df); these forms describe population-level curves.
+# The pond comparison tests whether an additional habitat-level intercept is needed.
+compare_final_formula_pond <- count ~ vocal_type * (
+  ns(hours_from_sunrise_s,df=6) + ns(season_day_s,df=5) + ns(temp_s,df=3) +
+    ns(wind_s,df=2) + period + other_wr_present_100) +
+  (1|pond) + (1+vocal_type||pair) + ou(time_ou+0|temporal_group)
+
+m_compare_pond <- glmmTMB(compare_final_formula_pond, data=binned_long,
+                          family=poisson, control=model_control)
+
+compare_final_formula <- update.formula(compare_final_formula_pond, .~.-(1|pond))
+m_compare_final <- glmmTMB(compare_final_formula, data=binned_long,
+                           family=poisson, control=model_control)
+
+AIC(m_compare_pond, m_compare_final)
+VarCorr(m_compare_pond)
+# Pond explained negligible additional variation (Delta AIC about 2 in favour of omitting it)
+
+# Do predictor effects differ between solo and collective calls?
+compare_common_formula <- count ~ vocal_type +
+  ns(hours_from_sunrise_s,df=6) + ns(season_day_s,df=5) + ns(temp_s,df=3) +
+  ns(wind_s,df=2) + period + other_wr_present_100 +
+  (1+vocal_type||pair) + ou(time_ou+0|temporal_group)
+
+m_compare_common <- glmmTMB(compare_common_formula, data=binned_long,
+                            family=poisson, control=model_control)
+
+# The nested-model LRT tests the full set of vocal_type-by-predictor interactions:
+# whether ecological and temporal associations differ jointly between vocalisation types.
+anova(m_compare_common, m_compare_final, test="Chisq")
+
+final_wald_tests <- Anova(m_compare_final, type=2, test.statistic="Chisq")
+final_wald_tests
+
+final_interaction_tests <- as.data.frame(final_wald_tests) %>%
+  rownames_to_column("term") %>%
+  filter(grepl("vocal_type", term), grepl(":", term))
+
+final_interaction_tests
+```
+
+# 6.4 Final-model diagnostics
+
+```{r final-model-checks}
+
+# Assess collinearity among the underlying ecological predictors in the common-effects
+# model, avoiding VIF inflation caused solely by interactions in the final model.
+check_collinearity(m_compare_common, component="conditional")
+
+# DHARMa
+set.seed(123)
+residuals_compare_final <- simulateResiduals(m_compare_final,n=1000)
+plot(residuals_compare_final,quantreg=FALSE)
+testUniformity(residuals_compare_final)
+testDispersion(residuals_compare_final)
+testOutliers(residuals_compare_final,type="bootstrap")
+
+# DHARMa showed some departures, so also check whether the model reproduces
+# the main features of the observed count distribution.
+set.seed(123)
+n_sim <- 500
+
+# Draw new responses, including variation from the fitted random/temporal structure,
+# for the observed design rather than treating the fitted random effects as fixed.
+# This targeted check complements DHARMa; it does not negate any residual departures.
+set_simcodes(m_compare_final$obj, val="random")
+simulated_counts <- simulate(m_compare_final, nsim=n_sim)
+
+obs1 <- binned_long %>%
+  group_by(vocal_type) %>%
+  summarise(Mean=mean(count), Variance=var(count),
+            `Zero proportion`=mean(count==0),
+            `95th percentile`=quantile(count,0.95), .groups="drop")
+
+# Calculate lag-1 correlation only for consecutive 2-h bins within a pair and type;
+# intervals spanning recording gaps do not enter this summary.
+obs2 <- binned_long %>%
+  arrange(temporal_group, elapsed_2h_units) %>%
+  group_by(temporal_group) %>%
+  mutate(previous_count=lag(count), previous_time=lag(elapsed_2h_units)) %>%
+  filter(elapsed_2h_units-previous_time==1) %>%
+  ungroup() %>%
+  group_by(vocal_type) %>%
+  summarise(`Lag-1 correlation`=cor(count,previous_count,use="complete.obs"), .groups="drop")
+
+observed_stats <- left_join(obs1,obs2,by="vocal_type") %>%
+  pivot_longer(-vocal_type,names_to="statistic",values_to="observed")
+
+simulated_stats <- vector("list",n_sim)
+for(i in 1:n_sim){
+  x <- binned_long
+  x$sim_count <- simulated_counts[[i]]
+
+  s1 <- x %>% group_by(vocal_type) %>%
+    summarise(Mean=mean(sim_count), Variance=var(sim_count),
+              `Zero proportion`=mean(sim_count==0),
+              `95th percentile`=quantile(sim_count,0.95), .groups="drop")
+
+  s2 <- x %>% arrange(temporal_group,elapsed_2h_units) %>%
+    group_by(temporal_group) %>%
+    mutate(previous_count=lag(sim_count), previous_time=lag(elapsed_2h_units)) %>%
+    filter(elapsed_2h_units-previous_time==1) %>% ungroup() %>%
+    group_by(vocal_type) %>%
+    summarise(`Lag-1 correlation`=cor(sim_count,previous_count,use="complete.obs"), .groups="drop")
+
+  simulated_stats[[i]] <- left_join(s1,s2,by="vocal_type") %>%
+    mutate(simulation=i) %>%
+    pivot_longer(-c(vocal_type,simulation),names_to="statistic",values_to="value")
+}
+
+simulated_stats <- bind_rows(simulated_stats)
+
+predictive_check <- simulated_stats %>%
+  group_by(vocal_type,statistic) %>%
+  summarise(simulated_mean=mean(value), lower=quantile(value,0.025),
+            upper=quantile(value,0.975), .groups="drop") %>%
+  left_join(observed_stats,by=c("vocal_type","statistic")) %>%
+  mutate(within_interval=observed>=lower & observed<=upper)
+
+kable(predictive_check,digits=3)
+```
+
+# 6.5 Type-specific effects of predictors
+
+```{r type-specific-effects}
+
+# Joint tests within each vocalisation type. Values below span the observed range
+# and are used for the spline terms.
+spline_at <- list(
+  hours_from_sunrise_s=seq(min(binned_long$hours_from_sunrise_s,na.rm=TRUE),
+                           max(binned_long$hours_from_sunrise_s,na.rm=TRUE),length.out=7),
+  season_day_s=seq(min(binned_long$season_day_s,na.rm=TRUE),
+                   max(binned_long$season_day_s,na.rm=TRUE),length.out=6),
+  temp_s=seq(min(binned_long$temp_s,na.rm=TRUE),
+             max(binned_long$temp_s,na.rm=TRUE),length.out=4),
+  wind_s=seq(min(binned_long$wind_s,na.rm=TRUE),
+             max(binned_long$wind_s,na.rm=TRUE),length.out=3))
+
+# Joint tests evaluate each entire spline within a vocalisation type, rather than
+# attributing biological meaning to individual spline-basis coefficients.
+jt_vocal <- joint_tests(m_compare_final,by="vocal_type",at=spline_at)
+jt_vocal
+```
+
+# 6.6 Predicted effects from the final comparison model — Figure 3
+
+```{r figure-predicted-effects, fig.show='asis', fig.width=7.2, fig.height=8.1}
+
+# Predictions
+time_terms <- c("hours_from_sunrise_s [all]","vocal_type")
+season_terms <- c("season_day_s [all]","vocal_type")
+wind_terms <- c("wind_s [all]","vocal_type")
+temp_terms <- c("temp_s [all]","vocal_type")
+period_terms <- c("period [all]","vocal_type")
+other_terms <- c("other_wr_present_100 [0,1]","vocal_type")
+
+time_sd <- sd(binned_data$hours_from_sunrise, na.rm=TRUE)
+time_mean <- mean(binned_data$hours_from_sunrise, na.rm=TRUE)
+season_sd <- sd(binned_data$season_day, na.rm=TRUE)
+season_mean <- mean(binned_data$season_day, na.rm=TRUE)
+wind_sd <- sd(binned_data$wind, na.rm=TRUE)
+wind_mean <- mean(binned_data$wind, na.rm=TRUE)
+temp_sd <- sd(binned_data$temp, na.rm=TRUE)
+temp_mean <- mean(binned_data$temp, na.rm=TRUE)
+
+pred_time <- ggpredict(m_compare_final, terms=time_terms, type="fixed")
+pred_time <- as.data.frame(pred_time)
+pred_time$x_orig <- as.numeric(pred_time$x)*time_sd+time_mean
+
+pred_season <- ggpredict(m_compare_final, terms=season_terms, type="fixed")
+pred_season <- as.data.frame(pred_season)
+pred_season$x_orig <- as.numeric(pred_season$x)*season_sd+season_mean
+
+pred_wind <- ggpredict(m_compare_final, terms=wind_terms, type="fixed")
+pred_wind <- as.data.frame(pred_wind)
+pred_wind$x_orig <- as.numeric(pred_wind$x)*wind_sd+wind_mean
+
+pred_temp <- ggpredict(m_compare_final, terms=temp_terms, type="fixed")
+pred_temp <- as.data.frame(pred_temp)
+pred_temp$x_orig <- as.numeric(pred_temp$x)*temp_sd+temp_mean
+
+pred_period <- ggpredict(m_compare_final, terms=period_terms, type="fixed")
+pred_period <- as.data.frame(pred_period)
+period_x <- as.character(pred_period$x)
+period_levels <- c("0","1")
+period_labels <- c("Egg-laying","Incubation")
+pred_period$x_label <- factor(period_x, levels=period_levels, labels=period_labels)
+
+pred_other <- ggpredict(m_compare_final, terms=other_terms, type="fixed")
+pred_other <- as.data.frame(pred_other)
+other_x <- as.character(pred_other$x)
+other_levels <- c("0","1")
+other_labels <- c("Absent","Present")
+pred_other$x_label <- factor(other_x, levels=other_levels, labels=other_labels)
+
+# Plot settings
+vocal_colours <- c("solo"="#1f78b4","duet"="#d95f02")
+vocal_labels <- c("solo"="Solo calls","duet"="Collective calls")
+
+sunset_data <- distinct(binned_data, date, sunset_from_sunrise_h)
+mean_sunset <- mean(sunset_data$sunset_from_sunrise_h, na.rm=TRUE)
+sun_lines <- c(0, mean_sunset)
+
+y_limits <- c(0, NA)
+y_mult <- c(0, 0.05)
+y_expand <- expansion(mult=y_mult)
+y_labels <- function(x) formatC(x, format="f", digits=1)
+
+continuous_map <- aes(x=x_orig, y=predicted, colour=group, fill=group)
+discrete_map <- aes(x=x_label, y=predicted, colour=group)
+ribbon_map <- aes(ymin=conf.low, ymax=conf.high)
+error_map <- aes(ymin=conf.low, ymax=conf.high)
+
+blank_element <- element_blank()
+strip_theme <- theme(strip.text=blank_element, strip.background=blank_element)
+
+facet_gap <- unit(3.5,"mm")
+plot_margin <- margin(2, 5, 2, 5, unit="pt")
+spacing_theme <- theme(panel.spacing.x=facet_gap, plot.margin=plot_margin)
+
+# Time of day
+p_time <- ggplot(pred_time, continuous_map)
+p_time <- p_time+geom_ribbon(ribbon_map, alpha=0.15, colour=NA)
+p_time <- p_time+geom_line(linewidth=0.9)
+p_time <- p_time+geom_vline(xintercept=sun_lines, linetype="dashed", linewidth=0.35, alpha=0.7)
+p_time <- p_time+facet_wrap(~group, scales="free_y", nrow=1)
+p_time <- p_time+scale_colour_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_time <- p_time+scale_fill_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_time <- p_time+scale_y_continuous(limits=y_limits, expand=y_expand, labels=y_labels)
+p_time <- p_time+xlab("Hours from sunrise")+ylab(NULL)
+p_time <- p_time+theme_classic(base_size=9)
+p_time <- p_time+strip_theme
+p_time <- p_time+spacing_theme
+
+# Season
+p_season <- ggplot(pred_season, continuous_map)
+p_season <- p_season+geom_ribbon(ribbon_map, alpha=0.15, colour=NA)
+p_season <- p_season+geom_line(linewidth=0.9)
+p_season <- p_season+facet_wrap(~group, scales="free_y", nrow=1)
+p_season <- p_season+scale_colour_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_season <- p_season+scale_fill_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_season <- p_season+scale_y_continuous(limits=y_limits, expand=y_expand, labels=y_labels)
+p_season <- p_season+xlab("Days since 1 April")+ylab(NULL)
+p_season <- p_season+theme_classic(base_size=9)
+p_season <- p_season+strip_theme
+p_season <- p_season+spacing_theme
+
+# Wind speed
+p_wind <- ggplot(pred_wind, continuous_map)
+p_wind <- p_wind+geom_ribbon(ribbon_map, alpha=0.15, colour=NA)
+p_wind <- p_wind+geom_line(linewidth=0.9)
+p_wind <- p_wind+facet_wrap(~group, scales="free_y", nrow=1)
+p_wind <- p_wind+scale_colour_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_wind <- p_wind+scale_fill_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_wind <- p_wind+scale_y_continuous(limits=y_limits, expand=y_expand, labels=y_labels)
+p_wind <- p_wind+xlab("Wind speed (m/s)")+ylab(NULL)
+p_wind <- p_wind+theme_classic(base_size=9)
+p_wind <- p_wind+strip_theme
+p_wind <- p_wind+spacing_theme
+
+# Temperature
+p_temp <- ggplot(pred_temp, continuous_map)
+p_temp <- p_temp+geom_ribbon(ribbon_map, alpha=0.15, colour=NA)
+p_temp <- p_temp+geom_line(linewidth=0.9)
+p_temp <- p_temp+facet_wrap(~group, scales="free_y", nrow=1)
+p_temp <- p_temp+scale_colour_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_temp <- p_temp+scale_fill_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_temp <- p_temp+scale_y_continuous(limits=y_limits, expand=y_expand, labels=y_labels)
+p_temp <- p_temp+xlab("Temperature (°C)")+ylab(NULL)
+p_temp <- p_temp+theme_classic(base_size=9)
+p_temp <- p_temp+strip_theme
+p_temp <- p_temp+spacing_theme
+
+# Differences between breeding periods within each vocalisation type
+p_period <- ggplot(pred_period, discrete_map)
+p_period <- p_period+geom_point(size=2.2)
+p_period <- p_period+geom_errorbar(error_map, width=0.10, linewidth=0.6)
+p_period <- p_period+facet_wrap(~group, scales="free_y", nrow=1)
+p_period <- p_period+scale_colour_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_period <- p_period+scale_y_continuous(limits=y_limits, expand=y_expand, labels=y_labels)
+p_period <- p_period+xlab("Breeding period")+ylab(NULL)
+p_period <- p_period+theme_classic(base_size=9)
+p_period <- p_period+strip_theme
+p_period <- p_period+spacing_theme
+
+# Other Water Rail pair within 100 m
+p_other <- ggplot(pred_other, discrete_map)
+p_other <- p_other+geom_point(size=2.2)
+p_other <- p_other+geom_errorbar(error_map, width=0.10, linewidth=0.6)
+p_other <- p_other+facet_wrap(~group, scales="free_y", nrow=1)
+p_other <- p_other+scale_colour_manual(values=vocal_colours, labels=vocal_labels, name=NULL)
+p_other <- p_other+scale_y_continuous(limits=y_limits, expand=y_expand, labels=y_labels)
+p_other <- p_other+xlab("Other Water Rail pair within 100 m")+ylab(NULL)
+p_other <- p_other+theme_classic(base_size=9)
+p_other <- p_other+strip_theme
+p_other <- p_other+spacing_theme
+
+# Legend
+legend_source <- p_season+theme(legend.position="bottom", legend.text=element_text(size=9))
+legend_fig3 <- get_legend(legend_source)
+
+p_time <- p_time+theme(legend.position="none")
+p_season <- p_season+theme(legend.position="none")
+p_wind <- p_wind+theme(legend.position="none")
+p_temp <- p_temp+theme(legend.position="none")
+p_period <- p_period+theme(legend.position="none")
+p_other <- p_other+theme(legend.position="none")
+
+# Figure
+fig3_core <- wrap_plots(p_season, p_time, p_wind, p_temp, p_period, p_other, ncol=2)
+fig3_core <- fig3_core+plot_annotation(tag_levels="a")
+
+tag_text <- element_text(size=9, face="plain")
+tag_theme <- theme(plot.tag=tag_text)
+fig3_core <- fig3_core & tag_theme
+
+y_title <- ggplot()+ annotate("text", x=0.5, y=0.5, label="Predicted calls per 2-h bin", angle=90, size=3.5)+ xlim(0, 1)+ylim(0, 1)+theme_void()
+
+panel_widths <- c(0.065, 0.935)
+fig3_body <- plot_grid(y_title, fig3_core, ncol=2, rel_widths=panel_widths)
+
+figure_heights <- c(1, 0.055)
+fig3 <- plot_grid(fig3_body, legend_fig3, ncol=1, rel_heights=figure_heights)
+
+fig3
+```
+
+# 7.0 Preparing data for vocalisation-structure analyses
+
+```{r prepare-vocal-event-data}
+
+# Call structure is analysed per observed vocal event, not per 2-h bin.
+# Solo and collective call indicators are mutually exclusive in the source data.
+vocal_event_data <- raw_data %>% filter(solo>0 | duet>0)
+is_solo <- vocal_event_data$solo>0
+
+vocal_event_data$vocal_type <- "collective"
+vocal_event_data$vocal_type[is_solo] <- "solo"
+
+vocal_event_data$soft_total <- vocal_event_data$soft_1+vocal_event_data$soft_2
+vocal_event_data$loud_total <- vocal_event_data$loud_1+vocal_event_data$loud_2
+vocal_event_data$soft_total[is_solo] <- vocal_event_data$soft_solo[is_solo]
+vocal_event_data$loud_total[is_solo] <- vocal_event_data$loud_solo[is_solo]
+vocal_event_data$note_total <- vocal_event_data$soft_total+vocal_event_data$loud_total
+
+vocal_event_data$vocal_type <- factor(vocal_event_data$vocal_type,
+                                      levels=c("solo","collective"))
+vocal_event_data$meteo_datetime <- floor_date(vocal_event_data$obs_datetime,"hour")
+
+# Weather is matched at the event's station and hour; this assumes a unique weather
+# record per station-hour and retains the event as the unit of analysis.
+meteo_events <- meteo_data %>% select(station,meteo_datetime,temp,wind)
+
+vocal_event_data <- left_join(vocal_event_data,meteo_events,
+                              by=c("station","meteo_datetime"))
+
+vocal_event_data %>% group_by(vocal_type) %>%
+  summarise(n=n(),pairs=n_distinct(pair),mean_notes=mean(note_total),
+            sd_notes=sd(note_total))
+```
+
+# 7.1 Prepare predictors for vocalisation-structure analyses
+
+```{r prepare-vocal-predictors}
+
+# Time relative to sunrise and breeding season
+sun_times_events <- getSunlightTimes(date=unique(vocal_event_data$date),
+                                     lat=53.80276,lon=21.57069,
+                                     keep="sunrise",tz="Europe/Warsaw") %>%
+  transmute(date=as.Date(date),sunrise_datetime=sunrise)
+
+vocal_event_data <- left_join(vocal_event_data,sun_times_events,by="date")
+vocal_event_data$hours_from_sunrise <- as.numeric(
+  vocal_event_data$obs_datetime-vocal_event_data$sunrise_datetime,units="hours")
+vocal_event_data$season_day <- as.numeric(
+  vocal_event_data$date-as.Date(paste0(year(vocal_event_data$date),"-04-01")))
+
+vocal_event_data <- vocal_event_data %>%
+  mutate(across(c(hours_from_sunrise,season_day,temp,wind),
+                ~as.numeric(scale(.x)),.names="{.col}_s")) %>%
+  select(-sunrise_datetime)
+```
+
+# 8.0 Select the response distribution for vocalisation length
+
+```{r select-length-distribution}
+
+length_control <- glmmTMBControl(optCtrl=list(iter.max=10000,eval.max=10000))
+
+# Note_total has positive support thus zero-truncated count families were selected. 
+# The pair slope permits the difference in call length between solo and collective calls to vary among pairs.
+length_initial_formula <- note_total ~ vocal_type * (
+  ns(hours_from_sunrise_s,df=4) + ns(season_day_s,df=4) + temp_s + wind_s +
+    period + other_wr_100) +
+  (1|pond) + (1+vocal_type||pair) + (1|no)
+
+family_tpois <- truncated_poisson(link="log")
+family_tnb1 <- truncated_nbinom1(link="log")
+family_tnb2 <- truncated_nbinom2(link="log")
+family_tcompois <- truncated_compois(link="log")
+
+m_length_tpois <- glmmTMB(length_initial_formula,data=vocal_event_data,family=family_tpois,control=length_control)
+m_length_tnb1 <- glmmTMB(length_initial_formula,data=vocal_event_data,family=family_tnb1,control=length_control)
+m_length_tnb2 <- glmmTMB(length_initial_formula,data=vocal_event_data,family=family_tnb2,control=length_control)
+m_length_tcompois <- glmmTMB(length_initial_formula,data=vocal_event_data,family=family_tcompois,control=length_control)
+
+AIC(m_length_tpois,m_length_tnb1,m_length_tnb2,m_length_tcompois)
+```
+
+# 8.1 Select functional forms for vocalisation length
+
+```{r select-length-functional-forms}
+
+# Use truncated Poisson here because the COM-Poisson models are much slower.
+# This is a computational screening approximation: preferred spline dimensions under
+# truncated Poisson are carried into the final COM-Poisson model.
+# Check time at 3-5 df, season from 3 to 5 df, and temperature and wind from linear to 3 df; within 2 AIC units keep the simpler form
+
+# Time
+m_length_time3 <- update(m_length_tpois,formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=3))
+m_length_time5 <- update(m_length_tpois,formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=5))
+AIC(m_length_time3,m_length_tpois,m_length_time5)
+
+# Season
+m_length_season_linear <- update(m_length_tpois,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*season_day_s)
+m_length_season2 <- update(m_length_tpois,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=2))
+m_length_season3 <- update(m_length_tpois,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=3))
+m_length_season5 <- update(m_length_tpois,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=5))
+AIC(m_length_season_linear,m_length_season2,m_length_season3,m_length_tpois,m_length_season5)
+
+# Temperature
+m_length_temp2 <- update(m_length_tpois,formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=2))
+m_length_temp3 <- update(m_length_tpois,formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=3))
+AIC(m_length_tpois,m_length_temp2,m_length_temp3)
+
+# Wind
+m_length_wind2 <- update(m_length_tpois,formula=.~.-vocal_type*wind_s+vocal_type*ns(wind_s,df=2))
+m_length_wind3 <- update(m_length_tpois,formula=.~.-vocal_type*wind_s+vocal_type*ns(wind_s,df=3))
+AIC(m_length_tpois,m_length_wind2,m_length_wind3)
+```
+
+# 8.2 Final model for vocalisation length
+
+```{r final-length-model}
+
+# Screening retained 4 df for time and 2 df for season, with linear temperature
+# and wind effects. The session intercept accounts for multiple events within a session.
+length_final_formula <- note_total ~ vocal_type * (
+  ns(hours_from_sunrise_s,df=4) + ns(season_day_s,df=2) + temp_s + wind_s +
+    period + other_wr_100) +
+  (1|pond) + (1+vocal_type||pair) + (1|no)
+
+# Allow dispersion to differ between solo and collective calls?
+m_length_common <- glmmTMB(length_final_formula,data=vocal_event_data,
+                           family=family_tcompois,control=length_control)
+m_length_type_disp <- glmmTMB(length_final_formula,data=vocal_event_data,
+                              family=family_tcompois,dispformula=~vocal_type,
+                              control=length_control)
+
+AIC(m_length_common,m_length_type_disp)
+# The AIC comparison supports vocal-type-specific dispersion (improvement
+# about 15 AIC units), allowing residual variation in note totals to differ by type.
+
+m_length_final <- m_length_type_disp
+Anova(m_length_final,type=2,test.statistic="Chisq")
+```
+
+# 8.3 Tests and diagnostics of the final vocalisation-length model
+
+```{r length-model-checks}
+
+# This linear model is used only to inspect collinearity of fixed predictors;
+# it is not an alternative inferential model for the truncated count response.
+m_length_vif <- lm(note_total ~ vocal_type + ns(hours_from_sunrise_s,df=4) +
+                     ns(season_day_s,df=2) + temp_s + wind_s + period + other_wr_100,
+                   data=vocal_event_data)
+check_collinearity(m_length_vif)
+
+# DHARMa
+set.seed(123)
+residuals_length <- simulateResiduals(m_length_final,n=1000)
+plot(residuals_length,quantreg=FALSE)
+testUniformity(residuals_length)
+testDispersion(residuals_length)
+testOutliers(residuals_length,type="bootstrap")
+
+# DHARMa departures were checked against the observed distribution using simulations.
+set.seed(123)
+n_sim <- 500
+
+# Whole-model simulations check whether the fitted model reproduces the observed mean,
+# variance and upper-tail quantiles for each call type
+set_simcodes(m_length_final$obj,val="random")
+simulated_length <- simulate(m_length_final,nsim=n_sim)
+
+observed_length_stats <- vocal_event_data %>%
+  group_by(vocal_type) %>%
+  summarise(Mean=mean(note_total), Variance=var(note_total),
+            `95th percentile`=quantile(note_total,0.95),
+            `99th percentile`=quantile(note_total,0.99),
+            `99.5th percentile`=quantile(note_total,0.995), .groups="drop") %>%
+  pivot_longer(-vocal_type,names_to="statistic",values_to="observed")
+
+simulated_length_stats <- vector("list",n_sim)
+for(i in 1:n_sim){
+  dat <- vocal_event_data
+  dat$sim_length <- simulated_length[[i]]
+  simulated_length_stats[[i]] <- dat %>%
+    group_by(vocal_type) %>%
+    summarise(Mean=mean(sim_length), Variance=var(sim_length),
+              `95th percentile`=quantile(sim_length,0.95),
+              `99th percentile`=quantile(sim_length,0.99),
+              `99.5th percentile`=quantile(sim_length,0.995), .groups="drop") %>%
+    mutate(simulation=i) %>%
+    pivot_longer(-c(vocal_type,simulation),names_to="statistic",values_to="value")
+}
+
+simulated_length_stats <- bind_rows(simulated_length_stats)
+length_predictive_check <- simulated_length_stats %>%
+  group_by(vocal_type,statistic) %>%
+  summarise(simulated_mean=mean(value), lower=quantile(value,0.025),
+            upper=quantile(value,0.975), .groups="drop") %>%
+  left_join(observed_length_stats,by=c("vocal_type","statistic")) %>%
+  mutate(within_interval=observed>=lower & observed<=upper)
+
+kable(length_predictive_check,digits=3)
+```
+
+# 8.4 Type-specific effects on vocalisation length
+
+```{r length-type-specific-effects}
+
+length_at <- list(
+  hours_from_sunrise_s=seq(min(vocal_event_data$hours_from_sunrise_s,na.rm=TRUE),
+                           max(vocal_event_data$hours_from_sunrise_s,na.rm=TRUE),length.out=5),
+  season_day_s=seq(min(vocal_event_data$season_day_s,na.rm=TRUE),
+                   max(vocal_event_data$season_day_s,na.rm=TRUE),length.out=3))
+
+joint_tests(m_length_final,by="vocal_type",at=length_at)
+emtrends(m_length_final,~vocal_type,var="temp_s")
+emtrends(m_length_final,~vocal_type,var="wind_s")
+emtrends(m_length_final,~vocal_type,var="other_wr_100")
+
+length_period <- emmeans(m_length_final,~period|vocal_type)
+length_period
+pairs(length_period)
+```
+
+# 9.0 Select the response distribution for vocalisation composition
+
+```{r select-composition-distribution}
+
+comp_control <- glmmTMBControl(optCtrl=list(iter.max=10000,eval.max=10000))
+
+# The two-column response retains the number of loud and soft notes in each call series;
+# beta-binomial models allow extra-binomial variation between calls with unequal totals.
+composition_initial_formula <- cbind(loud_total,soft_total) ~ vocal_type * (
+  ns(hours_from_sunrise_s,df=4) + ns(season_day_s,df=4) + temp_s + wind_s +
+    period + other_wr_100) +
+  (1|pond) + (1+vocal_type||pair) + (1|no)
+
+family_binomial <- binomial(link="logit")
+family_betabinomial <- betabinomial(link="logit")
+
+m_comp_binomial <- glmmTMB(composition_initial_formula,data=vocal_event_data,
+                           family=family_binomial,control=comp_control)
+m_comp_betabinomial <- glmmTMB(composition_initial_formula,data=vocal_event_data,
+                               family=family_betabinomial,control=comp_control)
+
+AIC(m_comp_binomial,m_comp_betabinomial)
+# The AIC comparison strongly supports beta-binomial over binomial,
+# indicating that a common binomial success probability is too restrictive.
+
+m_comp_betabinomial$fit$convergence
+m_comp_betabinomial$sdr$pdHess
+```
+
+# 9.1 Select functional forms for vocalisation composition
+
+```{r select-composition-functional-forms}
+
+# Spline selection as previously. One predictor at a time; keep the simpler form when delta AIC < 2.
+
+# Time
+m_comp_time_linear <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*hours_from_sunrise_s)
+m_comp_time2 <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=2))
+m_comp_time3 <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=3))
+m_comp_time5 <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(hours_from_sunrise_s,df=4)+vocal_type*ns(hours_from_sunrise_s,df=5))
+AIC(m_comp_time_linear,m_comp_time2,m_comp_time3,m_comp_betabinomial,m_comp_time5)
+
+# Season
+m_comp_season_linear <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*season_day_s)
+m_comp_season2 <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=2))
+m_comp_season3 <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=3))
+m_comp_season5 <- update(m_comp_betabinomial,formula=.~.-vocal_type*ns(season_day_s,df=4)+vocal_type*ns(season_day_s,df=5))
+AIC(m_comp_season_linear,m_comp_season2,m_comp_season3,m_comp_betabinomial,m_comp_season5)
+
+# Temperature
+m_comp_temp2 <- update(m_comp_betabinomial,formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=2))
+m_comp_temp3 <- update(m_comp_betabinomial,formula=.~.-vocal_type*temp_s+vocal_type*ns(temp_s,df=3))
+AIC(m_comp_betabinomial,m_comp_temp2,m_comp_temp3)
+
+# Wind
+m_comp_wind2 <- update(m_comp_betabinomial,formula=.~.-vocal_type*wind_s+vocal_type*ns(wind_s,df=2))
+m_comp_wind3 <- update(m_comp_betabinomial,formula=.~.-vocal_type*wind_s+vocal_type*ns(wind_s,df=3))
+AIC(m_comp_betabinomial,m_comp_wind2,m_comp_wind3)
+```
+
+# 9.2 Final model for vocalisation composition
+
+```{r final-composition-model}
+
+# Screening retained a 2-df time-of-day spline; season, temperature and wind remain
+# linear. Vocal-type interactions test whether these associations differ by call type.
+comp_final_formula <- cbind(loud_total,soft_total) ~ vocal_type * (
+  ns(hours_from_sunrise_s,df=2) + season_day_s + temp_s + wind_s +
+    period + other_wr_100) +
+  (1|pond) + (1+vocal_type||pair) + (1|no)
+
+# Different dispersion for solo and collective calls?
+m_comp_common <- glmmTMB(comp_final_formula,data=vocal_event_data,
+                         family=family_betabinomial,control=comp_control)
+m_comp_disp <- glmmTMB(comp_final_formula,data=vocal_event_data,
+                       family=family_betabinomial,dispformula=~vocal_type,
+                       control=comp_control)
+
+AIC(m_comp_common,m_comp_disp)
+# Type-specific dispersion substantially improved AIC.
+# The negligible pond variance permits the simpler final random structure while the
+# pair-level intercept/slope and within-session dependence remain represented.
+
+# Pond variance was negligible, so compare with the simpler random structure
+m_comp_final <- update(m_comp_disp,formula=.~.-(1|pond))
+AIC(m_comp_disp,m_comp_final)
+
+m_comp_final$fit$convergence
+m_comp_final$sdr$pdHess
+summary(m_comp_final)
+VarCorr(m_comp_final)
+```
+
+# 9.3 Tests and diagnostics of the final model
+
+```{r composition-model-checks}
+
+# The proportion-scale lm is a predictor-collinearity diagnostic only;
+# inference about composition comes from the fitted beta-binomial GLMM.
+m_comp_vif <- lm(I(loud_total/(loud_total+soft_total)) ~ vocal_type +
+                   ns(hours_from_sunrise_s,df=2) + season_day_s + temp_s + wind_s +
+                   period + other_wr_100,data=vocal_event_data)
+check_collinearity(m_comp_vif)
+
+# DHARMa
+set.seed(123)
+residuals_comp <- simulateResiduals(m_comp_final,n=1000,plot=FALSE)
+plot(residuals_comp,quantreg=FALSE)
+testUniformity(residuals_comp,plot=FALSE)
+testDispersion(residuals_comp,plot=FALSE)
+testOutliers(residuals_comp,type="bootstrap",plot=FALSE)
+
+# DHARMa departures were checked against the observed composition distribution.
+set.seed(123)
+n_sim <- 500
+
+# For each recorded call series, simulate the numbers of loud and soft notes
+# while keeping the observed total number of notes fixed.
+# Check the mean/variance of loud-note proportion and the all-loud/all-soft endpoints;
+set_simcodes(m_comp_final$obj,val="random")
+simulated_comp <- simulate(m_comp_final,nsim=n_sim)
+
+observed_comp_stats <- vocal_event_data %>%
+  mutate(loud_prop=loud_total/(loud_total+soft_total)) %>%
+  group_by(vocal_type) %>%
+  summarise(Mean=mean(loud_prop), Variance=var(loud_prop),
+            `All-soft proportion`=mean(loud_prop==0),
+            `All-loud proportion`=mean(loud_prop==1), .groups="drop") %>%
+  pivot_longer(-vocal_type,names_to="statistic",values_to="observed")
+
+simulated_comp_stats <- vector("list",n_sim)
+for(i in 1:n_sim){
+  dat <- vocal_event_data
+  sim <- simulated_comp[[i]]
+  dat$sim_loud <- sim[,1]
+  dat$sim_soft <- sim[,2]
+  dat$sim_prop <- dat$sim_loud/(dat$sim_loud+dat$sim_soft)
+
+  simulated_comp_stats[[i]] <- dat %>%
+    group_by(vocal_type) %>%
+    summarise(Mean=mean(sim_prop), Variance=var(sim_prop),
+              `All-soft proportion`=mean(sim_prop==0),
+              `All-loud proportion`=mean(sim_prop==1), .groups="drop") %>%
+    mutate(simulation=i) %>%
+    pivot_longer(-c(vocal_type,simulation),names_to="statistic",values_to="value")
+}
+
+simulated_comp_stats <- bind_rows(simulated_comp_stats)
+comp_predictive_check <- simulated_comp_stats %>%
+  group_by(vocal_type,statistic) %>%
+  summarise(simulated_mean=mean(value), lower=quantile(value,0.025),
+            upper=quantile(value,0.975), .groups="drop") %>%
+  left_join(observed_comp_stats,by=c("vocal_type","statistic")) %>%
+  mutate(within_interval=observed>=lower & observed<=upper)
+
+kable(comp_predictive_check,digits=3)
+```
+
+# 9.4 Predictor effects within solo and collective calls
+
+```{r composition-type-specific-effects}
+
+Anova(m_comp_final,type=2,test.statistic="Chisq")
+
+comp_at <- list(hours_from_sunrise_s=seq(
+  min(vocal_event_data$hours_from_sunrise_s,na.rm=TRUE),
+  max(vocal_event_data$hours_from_sunrise_s,na.rm=TRUE),length.out=3))
+
+# Jointly test the full time spline for each type; emtrends below describes the
+# slope of each linear predictor on the model's link scale.
+joint_tests(m_comp_final,by="vocal_type",at=comp_at)
+emtrends(m_comp_final,~vocal_type,var="season_day_s")
+emtrends(m_comp_final,~vocal_type,var="temp_s")
+emtrends(m_comp_final,~vocal_type,var="wind_s")
+emtrends(m_comp_final,~vocal_type,var="other_wr_100")
+
+comp_period <- emmeans(m_comp_final,~period|vocal_type,type="response")
+comp_period
+pairs(comp_period)
+```
+
+# 10.0 Predicted interaction effects on call structure — Figure 4
+
+```{r figure-call-structure-interactions, fig.show='asis', fig.width=7.2, fig.height=7.6}
+
+# Predictions
+length_time_terms <- c("hours_from_sunrise_s [all]","vocal_type")
+length_season_terms <- c("season_day_s [all]","vocal_type")
+comp_neighbour_terms <- c("other_wr_100 [all]","vocal_type")
+
+pred_length_time <- ggpredict(m_length_final, terms=length_time_terms, type="fixed")
+pred_length_time <- as.data.frame(pred_length_time)
+
+pred_length_season <- ggpredict(m_length_final, terms=length_season_terms, type="fixed")
+pred_length_season <- as.data.frame(pred_length_season)
+
+pred_comp_neighbour <- ggpredict(m_comp_final, terms=comp_neighbour_terms, type="fixed")
+pred_comp_neighbour <- as.data.frame(pred_comp_neighbour)
+
+# Back-transformation values
+event_time_sd <- sd(vocal_event_data$hours_from_sunrise, na.rm=TRUE)
+event_time_mean <- mean(vocal_event_data$hours_from_sunrise, na.rm=TRUE)
+event_season_sd <- sd(vocal_event_data$season_day, na.rm=TRUE)
+event_season_mean <- mean(vocal_event_data$season_day, na.rm=TRUE)
+
+time_x <- as.numeric(pred_length_time$x)
+season_x <- as.numeric(pred_length_season$x)
+neighbour_x <- as.numeric(pred_comp_neighbour$x)
+
+pred_length_time$x_orig <- time_x*event_time_sd+event_time_mean
+pred_length_season$x_orig <- season_x*event_season_sd+event_season_mean
+pred_comp_neighbour$x_orig <- neighbour_x
+
+# Plot settings
+solo_colour <- "#1f78b4"
+collective_colour <- "#d95f02"
+
+plot_margin <- margin(3, 4, 3, 4, unit="pt")
+base_theme <- theme_classic(base_size=8.5)
+base_theme <- base_theme+theme(plot.margin=plot_margin, axis.title=element_text(size=8.5), axis.text=element_text(size=8), legend.position="none", plot.tag=element_text(size=9, face="bold"))
+
+y_expand <- expansion(mult=c(0, 0.05))
+comp_expand <- expansion(mult=c(0, 0.03))
+
+# Sunrise and mean sunset
+sunset_data <- distinct(binned_data, date, sunset_from_sunrise_h)
+mean_sunset <- mean(sunset_data$sunset_from_sunrise_h, na.rm=TRUE)
+sun_lines <- c(0, mean_sunset)
+
+# Neighbour values
+neighbour_breaks <- unique(vocal_event_data$other_wr_100)
+neighbour_breaks <- sort(neighbour_breaks)
+
+solo_comp_breaks <- seq(0, 0.3, by=0.1)
+collective_comp_breaks <- seq(0.6, 1.0, by=0.1)
+
+# Split predictions by vocalisation type
+pred_length_time_solo <- pred_length_time[pred_length_time$group=="solo", ]
+pred_length_time_collective <- pred_length_time[pred_length_time$group=="collective", ]
+
+pred_length_season_solo <- pred_length_season[pred_length_season$group=="solo", ]
+pred_length_season_collective <- pred_length_season[pred_length_season$group=="collective", ]
+
+pred_comp_neighbour_solo <- pred_comp_neighbour[pred_comp_neighbour$group=="solo", ]
+pred_comp_neighbour_collective <- pred_comp_neighbour[pred_comp_neighbour$group=="collective", ]
+
+# a) Call length × time of day — solo
+p1 <- ggplot(pred_length_time_solo, aes(x=x_orig, y=predicted))
+p1 <- p1+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill=solo_colour, alpha=0.15, colour=NA)
+p1 <- p1+geom_line(colour=solo_colour, linewidth=0.9)
+p1 <- p1+geom_vline(xintercept=sun_lines, linetype="dashed", linewidth=0.35, alpha=0.7)
+p1 <- p1+scale_y_continuous(limits=c(0, NA), expand=y_expand)
+p1 <- p1+xlab("Hours from sunrise")+ylab("Number of notes")
+p1 <- p1+base_theme
+
+# b) Call length × time of day — collective
+p2 <- ggplot(pred_length_time_collective, aes(x=x_orig, y=predicted))
+p2 <- p2+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill=collective_colour, alpha=0.15, colour=NA)
+p2 <- p2+geom_line(colour=collective_colour, linewidth=0.9)
+p2 <- p2+geom_vline(xintercept=sun_lines, linetype="dashed", linewidth=0.35, alpha=0.7)
+p2 <- p2+scale_y_continuous(limits=c(0, NA), expand=y_expand)
+p2 <- p2+xlab("Hours from sunrise")+ylab(NULL)
+p2 <- p2+base_theme
+
+# c) Call length × season — solo
+p3 <- ggplot(pred_length_season_solo, aes(x=x_orig, y=predicted))
+p3 <- p3+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill=solo_colour, alpha=0.15, colour=NA)
+p3 <- p3+geom_line(colour=solo_colour, linewidth=0.9)
+p3 <- p3+scale_y_continuous(limits=c(0, NA), expand=y_expand)
+p3 <- p3+xlab("Days since 1 April")+ylab("Number of notes")
+p3 <- p3+base_theme
+
+# d) Call length × season — collective
+p4 <- ggplot(pred_length_season_collective, aes(x=x_orig, y=predicted))
+p4 <- p4+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill=collective_colour, alpha=0.15, colour=NA)
+p4 <- p4+geom_line(colour=collective_colour, linewidth=0.9)
+p4 <- p4+scale_y_continuous(limits=c(0, NA), expand=y_expand)
+p4 <- p4+xlab("Days since 1 April")+ylab(NULL)
+p4 <- p4+base_theme
+
+# e) Call composition × neighbouring pairs — solo
+p5 <- ggplot(pred_comp_neighbour_solo, aes(x=x_orig, y=predicted))
+p5 <- p5+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill=solo_colour, alpha=0.15, colour=NA)
+p5 <- p5+geom_line(colour=solo_colour, linewidth=0.9)
+p5 <- p5+scale_x_continuous(breaks=neighbour_breaks)
+p5 <- p5+scale_y_continuous(limits=c(0, 0.35), breaks=solo_comp_breaks, expand=comp_expand)
+p5 <- p5+xlab("Neighbouring pairs\nwithin 100 m")+ylab("Proportion of loud notes")
+p5 <- p5+base_theme
+
+# f) Call composition × neighbouring pairs — collective
+p6 <- ggplot(pred_comp_neighbour_collective, aes(x=x_orig, y=predicted))
+p6 <- p6+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), fill=collective_colour, alpha=0.15, colour=NA)
+p6 <- p6+geom_line(colour=collective_colour, linewidth=0.9)
+p6 <- p6+scale_x_continuous(breaks=neighbour_breaks)
+p6 <- p6+scale_y_continuous(limits=c(0.6, 1.0), breaks=collective_comp_breaks, expand=comp_expand)
+p6 <- p6+xlab("Neighbouring pairs\nwithin 100 m")+ylab(NULL)
+p6 <- p6+base_theme
+
+# Legend
+legend_colours <- c("solo"=solo_colour,"collective"=collective_colour)
+legend_breaks <- c("solo","collective")
+legend_labels <- c("Solo calls","Collective calls")
+
+legend_source <- ggplot(pred_length_time, aes(x=x_orig, y=predicted, colour=group, fill=group))
+legend_source <- legend_source+geom_ribbon(aes(ymin=conf.low, ymax=conf.high), alpha=0.15, colour=NA)
+legend_source <- legend_source+geom_line(linewidth=0.9)
+legend_source <- legend_source+scale_colour_manual(values=legend_colours, breaks=legend_breaks, labels=legend_labels, name=NULL)
+legend_source <- legend_source+scale_fill_manual(values=legend_colours, breaks=legend_breaks, labels=legend_labels, name=NULL)
+legend_source <- legend_source+theme_classic(base_size=8.5)
+legend_source <- legend_source+theme(legend.position="bottom", legend.title=element_blank(), legend.text=element_text(size=8.5))
+
+legend_fig4 <- get_legend(legend_source)
+
+# Figure
+fig4_core <- wrap_plots(p1, p2, p3, p4, p5, p6, ncol=2, byrow=TRUE)
+fig4_core <- fig4_core+plot_annotation(tag_levels="a")
+
+tag_theme <- theme(plot.tag=element_text(size=9, face="bold"), plot.tag.position=c(-0.03, 1))
+fig4_core <- fig4_core & tag_theme
+
+fig4 <- plot_grid(fig4_core, legend_fig4, ncol=1, rel_heights=c(1, 0.08))
+
+fig4
+```

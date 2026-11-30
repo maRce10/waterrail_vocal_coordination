@@ -414,14 +414,18 @@ aggregate(cbind(as_extreme = coordinated >= real_proportion) ~ metric + scenario
 
 ---
 
-&nbsp;
+::: {.callout-note collapse="true"}
+## Session information {.unnumbered .unlisted}
 
- <!-- add packages used, system details and versions  -->
+```{r session info}
+#| echo: false
 
-<font size="4">Session information</font>
-
-```{r session info, echo=F}
-
-sessioninfo::session_info()
+# if devtools is installed use devtools::session_info()
+if (requireNamespace("devtools", quietly = TRUE)) {
+  devtools::session_info()
+} else {
+  sessionInfo()
+}
 
 ```
+:::

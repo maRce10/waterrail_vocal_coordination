@@ -6,7 +6,7 @@ date: "2026-01-29"
 
 # 1.0 Load packages
 
-```{r setup, include=FALSE}
+```{r setup, message=FALSE, warning=FALSE}
 
 library(tidyverse)
 library(glmmTMB)
@@ -25,7 +25,7 @@ library(car)
 
 # 2.0 Load data
 
-```{r load-data, include=FALSE}
+```{r load-data, message=FALSE, warning=FALSE}
 
 raw_data <- read.csv2("../../data/coauthors/WR_RAW.csv", fileEncoding = "UTF-8")
 days_data <- read.csv2("../../data/coauthors/WR_days_FULL.csv", fileEncoding = "UTF-8")
@@ -34,7 +34,7 @@ meteo_data <- read.csv2("../../data/coauthors/WR_meteo.csv", fileEncoding = "UTF
 
 # 3.0 Prepare vocal data for binning
 
-```{r prepare-vocal-data, include=FALSE}
+```{r prepare-vocal-data, message=FALSE, warning=FALSE}
 
 # Rename the variables used below, attach pond identity and convert the main grouping variables to factors
 raw_data <- raw_data %>%
@@ -81,7 +81,7 @@ raw_data <- raw_data %>%
 
 # 3.1 Prepare meteorological data
 
-```{r prepare-meteo-data, include=FALSE}
+```{r prepare-meteo-data, message=FALSE, warning=FALSE}
 
 # Build hourly weather timestamps and keep temperature and wind for matching to acoustic data
 meteo_data$station <- as.factor(meteo_data$meteo.station)
@@ -101,7 +101,7 @@ meteo_data <- meteo_data %>% select(station, meteo_datetime, temp, wind)
 
 # 4.0 Aggregate vocalisations into 2-hour bins
 
-```{r aggregate-vocalisations, include=FALSE}
+```{r aggregate-vocalisations, message=FALSE, warning=FALSE}
 
 # Each 24-h session is divided into twelve 2-h bins, including bins with no vocalisations
 bin_width_hours <- 2
@@ -149,7 +149,7 @@ binned_data <- binned_data %>% rename(bin_start_datetime=bin_start, bin_end_date
 
 # 4.1 Add sunrise, sunset and time relative to sunrise
 
-```{r add-sunrise, include=FALSE}
+```{r add-sunrise, message=FALSE, warning=FALSE}
 
 # Sunrise and sunset are calculated for each recording date and then matched back to the 2-h bins
 binned_data$mid_bin_datetime <- binned_data$bin_start_datetime+ (binned_data$bin_end_datetime-binned_data$bin_start_datetime)/2
@@ -182,7 +182,7 @@ binned_data <- binned_data %>% select(-mid_bin_datetime, -sunrise_datetime, -sun
 
 # 4.2 Add meteorological data to 2-hour bins
 
-```{r aggregate-meteo, include=FALSE}
+```{r aggregate-meteo, message=FALSE, warning=FALSE}
 
 # Average weather measurements that fall inside each 2-h acoustic bin
 meteo_join <- join_by(station, bin_start <= meteo_datetime, bin_end > meteo_datetime)
@@ -198,7 +198,7 @@ binned_data <- left_join(binned_data, meteo_bins, by=c("no","bin"))
 
 # 5.0 Prepare predictors for analysis
 
-```{r prepare-predictors, include=FALSE}
+```{r prepare-predictors, message=FALSE, warning=FALSE}
 
 # Season is indexed to 1 April to compare breeding-stage timing across recording dates.
 # Scaling continuous predictors improves numerical stability without changing the data scale

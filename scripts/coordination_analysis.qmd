@@ -55,24 +55,11 @@ knitr::opts_chunk$set(
 
 # Purpose {.unnumbered .unlisted}
 
-- Test if waterrail pairs coordinate their calls
+- Test whether water rail partners coordinate their call series in time, beyond what is expected if each bird called independently
+- Measure coordination with two metrics: temporal proximity (time to the partner's nearest call series) and temporal overlap (number of overlapping call series)
+- Account for unknown caller identity: overlapping series are assigned to different birds and non-overlapping series are assigned at random under different assumptions about the relative contributions of the two partners
 
 :::
-
-# Analysis flowchart {.unnumbered .unlisted}
-```{mermaid, fig.align = "center"}
-flowchart LR
-  A[Read data] --> B(Format data) 
-  B --> C(Simulate random IDs)
-  C --> D(Run coordination)
-  D --> E(Check coordination scores) 
-
-style A fill:#44015466
-style B fill:#3E4A894D
-style C fill:#26828E4D
-style D fill:#6DCD594D
-
-```
 
 # Load packages {.unnumbered .unlisted}
 
